@@ -1,0 +1,374 @@
+import React, { useState } from "react";
+
+/** Ghost Aviator – Fixed + Gap + Pair Signals (No external UI libs)
+ *  - Enter last HIGH ODD + TIME (HH:MM)
+ *  - Uses your GAP rules to make a window
+ *  - Matches window against FIXED PAIRS (main/backup) and outputs signal cards
+ *  - Safe target 5x + band-based stretch + optional single-odd guess
+ *  - Extra high-odd add-ons per band (display only)
+ *
+ *  NOTE: This is a helper. It does NOT guarantee outcomes. Use strict bankroll control.
+ */
+
+/* ============ Config (edit as you like) ============ */
+// Gap rules (minutes)
+const GAP_TABLE = {
+  "10-20": [8, 15],
+  "20-30": [15, 20],
+  "30-50": [18, 25],
+  "50-70": [30, 40],
+  "70-100": [45, 60],
+};
+
+// Default fixed PAIRS: [main, backup] (minutes)
+const DEFAULT_PAIRS = [
+  [3, 6],
+  [10, 13],
+  [15, 18],
+  [21, 24],
+  [29, 32],
+  [38, 42],
+  [45, 48],
+  [57, 0],
+];
+
+// Stretch targets to show per band
+const STRETCH = {
+  "10-20": [15, 20],
+  "20-30": [20, 30],
+  "30-50": [15, 30],
+  "50-70": [15, 30],
+  "70-100": [10, 20],
+};
+
+// Optional extra high odds to display (comma-separated string per band)
+const EXTRA = {
+  "10-20": "",
+  "20-30": "",
+  "30-50": "",
+  "50-70": "",
+  "70-100": "",
+};
+
+/* ============ Helpers ============ */
+const pad = (n) => String(n).padStart(2, "0");
+const hmToMin = (hm) => {
+  const [h, m] = hm.split(":").map(Number);
+  return h * 60 + m;
+};
+const minToHM = (t) => {
+  const mod = ((t % (24 * 60)) + 24 * 60) % (24 * 60);
+  const h = Math.floor(mod / 60);
+  const m = mod % 60;
+  return `${pad(h)}:${pad(m)}`;
+};
+const classifyOdd = (odd) =>
+  odd < 20 ? "10-20" : odd < 30 ? "20-30" : odd < 50 ? "30-50" : odd < 70 ? "50-70" : "70-100";
+
+// "3/6, 10/13, ..." -> [[3,6], [10,13], ...]
+function parsePairs(text) {
+  return text
+    .split(/[,\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => {
+      const [a, b] = s.split("/").map((v) => Number(v.trim()));
+      return Number.isFinite(a) && Number.isFinite(b) && a >= 0 && a < 60 && b >= 0 && b < 60
+        ? [a, b]
+        : null;
+    })
+    .filter(Boolean);
+}
+const pairsToString = (pairs) => pairs.map(([a, b]) => `${a}/${b}`).join(", ");
+
+// find pair hits inside [gapMin, gapMax] minutes after lastHM
+function findPairHits({ lastHM, gapMin, gapMax, pairs, horizon = 120 }) {
+  const start = hmToMin(lastHM) + gapMin;
+  const end = hmToMin(lastHM) + gapMax;
+  const hits = [];
+  for (let t = start; t <= end && t <= hmToMin(lastHM) + horizon; t++) {
+    const minute = t % 60;
+    for (const [main, backup] of pairs) {
+      if (minute === main || minute === backup) {
+        const mainTime = t;
+        const otherMin = minute === main ? backup : main;
+        let backupTime = t - (t % 60) + otherMin;
+        if (otherMin < (t % 60)) backupTime += 60; // move to next hour if needed
+        hits.push({ tMain: mainTime, tBackup: backupTime });
+        break;
+      }
+    }
+  }
+  // dedupe by main-time
+  const seen = new Set();
+  return hits.filter((h) => {
+    const k = `${h.tMain}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+/* ============ UI (plain CSS-in-JS) ============ */
+const box = {
+  background: "#0f172aCC",
+  border: "1px solid #334155",
+  borderRadius: 16,
+  padding: 16,
+};
+const input = {
+  width: "100%",
+  background: "#0b1220",
+  border: "1px solid #334155",
+  color: "#e2e8f0",
+  borderRadius: 10,
+  padding: "10px 12px",
+};
+const btn = {
+  background: "#7c3aed",
+  color: "white",
+  border: "0",
+  borderRadius: 12,
+  padding: "10px 14px",
+  cursor: "pointer",
+};
+const tag = {
+  display: "inline-block",
+  padding: "4px 8px",
+  borderRadius: 8,
+  border: "1px solid #475569",
+  background: "#0b1220",
+  marginRight: 6,
+  marginBottom: 6,
+};
+
+/* ============ App ============ */
+export default function App() {
+  // inputs
+  const [lastOdd, setLastOdd] = useState(36.9);
+  const [lastHM, setLastHM] = useState("13:52");
+  const [pairsText, setPairsText] = useState(pairsToString(DEFAULT_PAIRS));
+  const [includeSingleGuess, setIncludeSingleGuess] = useState(true);
+
+  // outputs
+  const [results, setResults] = useState([]);
+
+  // generate
+  function onGenerate() {
+    const odd = Number(lastOdd);
+    if (!Number.isFinite(odd) || !/^\d{1,2}:\d{2}$/.test(lastHM)) {
+      alert("Please enter a valid odd and time (HH:MM).");
+      return;
+    }
+
+    const band = classifyOdd(odd);
+    const [gapMin, gapMax] = GAP_TABLE[band];
+    const pairs = parsePairs(pairsText);
+    if (pairs.length === 0) {
+      alert("Please enter at least one pair like 3/6, 10/13, ...");
+      return;
+    }
+
+    const hits = findPairHits({ lastHM, gapMin, gapMax, pairs });
+
+    const stretch = STRETCH[band] || [15, 30];
+    const extra = (EXTRA[band] || "")
+      .split(/[, ]+/)
+      .filter(Boolean)
+      .map((n) => Number(n))
+      .filter((n) => n > 0)
+      .slice(0, 3);
+
+    const rows = hits.map((h) => {
+      const timeMain = minToHM(h.tMain);
+      const timeBackup = minToHM(h.tBackup);
+      const delta = h.tMain - hmToMin(lastHM);
+      let guess = 0;
+      if (includeSingleGuess) {
+        // simple band-based single-odd suggestion
+        if (band === "10-20") guess = 15;
+        else if (band === "20-30") guess = 20;
+        else if (band === "30-50") guess = 18;
+        else if (band === "50-70") guess = 20;
+        else guess = 15;
+      }
+      return { timeMain, timeBackup, delta, band, stretch, extra, guess };
+    });
+
+    setResults(rows);
+  }
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#0b0e14", color: "#e2e8f0", padding: 16 }}>
+      <div style={{ maxWidth: 900, margin: "0 auto", display: "grid", gap: 16 }}>
+        {/* Header */}
+        <div style={{ ...box, display: "flex", alignItems: "center", gap: 12 }}>
+          <div
+            style={{
+              width: 28,
+              height: 28,
+              borderRadius: "50%",
+              background: "linear-gradient(135deg,#cbd5e1,#a78bfa)",
+              color: "#0b0e14",
+              fontWeight: 800,
+              display: "grid",
+              placeItems: "center",
+            }}
+          >
+            G
+          </div>
+          <div style={{ fontWeight: 700 }}>Ghost Aviator – Fixed · Gap · Pair Signals</div>
+          <div style={{ marginLeft: "auto", fontSize: 12, color: "#94a3b8" }}>
+            Helper only • No guarantees
+          </div>
+        </div>
+
+        {/* Controls */}
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+          <div style={box}>
+            <div style={{ fontWeight: 600, marginBottom: 8 }}>Inputs</div>
+            <div style={{ display: "grid", gap: 8 }}>
+              <div>
+                <div style={{ fontSize: 14, marginBottom: 4 }}>Last High Odd</div>
+                <input style={input} value={lastOdd} onChange={(e) => setLastOdd(e.target.value)} />
+              </div>
+              <div>
+                <div style={{ fontSize: 14, marginBottom: 4 }}>Last Time (HH:MM)</div>
+                <input style={input} value={lastHM} onChange={(e) => setLastHM(e.target.value)} />
+              </div>
+              <div>
+                <div style={{ fontSize: 14, marginBottom: 4 }}>Fixed Pair Minutes (main/backup)</div>
+                <input
+                  style={input}
+                  value={pairsText}
+                  onChange={(e) => setPairsText(e.target.value)}
+                  placeholder="e.g., 3/6, 10/13, 15/18, 21/24, 29/32, 38/42, 45/48, 57/0"
+                />
+                <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 6 }}>
+                  Format: a/b, c/d … (0–59). Example: <b>3/6, 10/13, 15/18, 21/24, 29/32, 38/42, 45/48, 57/0</b>
+                </div>
+              </div>
+              <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
+                <input
+                  type="checkbox"
+                  checked={includeSingleGuess}
+                  onChange={(e) => setIncludeSingleGuess(e.target.checked)}
+                />
+                Include single-odd guess
+              </label>
+              <button style={btn} onClick={onGenerate}>
+                Generate Signals
+              </button>
+            </div>
+          </div>
+
+          <div style={box}>
+            <div style={{ fontWeight: 600, marginBottom: 8 }}>Gap Rules & Stretch</div>
+            <div style={{ display: "grid", gap: 8, fontSize: 14 }}>
+              {Object.entries(GAP_TABLE).map(([band, [lo, hi]]) => (
+                <div key={band} style={{ display: "flex", justifyContent: "space-between" }}>
+                  <div>{band}:</div>
+                  <div>
+                    gap {lo}–{hi}m &nbsp;|&nbsp; stretch {STRETCH[band][0]}x / {STRETCH[band][1]}x
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div style={{ marginTop: 10, fontSize: 12, color: "#94a3b8" }}>
+              Extra high-odds shown per band:{" "}
+              {Object.entries(EXTRA).map(([band, s]) => (
+                <span key={band} style={{ ...tag }}>
+                  {band}: {s || "—"}
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Results */}
+        <div style={box}>
+          <div style={{ fontWeight: 600, marginBottom: 8 }}>Signals</div>
+          {results.length === 0 ? (
+            <div style={{ color: "#94a3b8", fontSize: 14 }}>
+              No pair match inside the window. Wait for the next window.
+            </div>
+          ) : (
+            <div style={{ display: "grid", gap: 12 }}>
+              {results.map((row, i) => (
+                <div key={i} style={{ ...box, background: "#0b1220" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      gap: 10,
+                      alignItems: "center",
+                      fontWeight: 700,
+                      fontSize: 18,
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: 24,
+                        height: 24,
+                        borderRadius: "50%",
+                        background: "linear-gradient(135deg,#cbd5e1,#a78bfa)",
+                        color: "#0b0e14",
+                        display: "grid",
+                        placeItems: "center",
+                        fontWeight: 800,
+                      }}
+                    >
+                      G
+                    </div>
+                    <span>{row.timeMain}</span>
+                    <span style={{ color: "#94a3b8", fontWeight: 500 }}>/</span>
+                    <span>{row.timeBackup}</span>
+                    <span style={{ color: "#94a3b8", fontSize: 12 }}>
+                      &nbsp; (+{row.delta}m • {row.band})
+                    </span>
+                  </div>
+
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 8, marginTop: 8 }}>
+                    <div style={{ ...box, background: "#0f172a" }}>
+                      <div style={{ color: "#94a3b8", fontSize: 12 }}>Primary</div>
+                      <div style={{ fontSize: 22, fontWeight: 800 }}>5x</div>
+                      <div style={{ color: "#94a3b8", fontSize: 12 }}>(safe)</div>
+                    </div>
+                    <div style={{ ...box, background: "#0f172a" }}>
+                      <div style={{ color: "#94a3b8", fontSize: 12 }}>Stretch A</div>
+                      <div style={{ fontSize: 22, fontWeight: 800 }}>{row.stretch[0]}x</div>
+                    </div>
+                    <div style={{ ...box, background: "#0f172a" }}>
+                      <div style={{ color: "#94a3b8", fontSize: 12 }}>Stretch B</div>
+                      <div style={{ fontSize: 22, fontWeight: 800 }}>{row.stretch[1]}x</div>
+                    </div>
+                    <div style={{ ...box, background: "#0f172a" }}>
+                      <div style={{ color: "#94a3b8", fontSize: 12 }}>Extras</div>
+                      <div>
+                        {row.extra.length === 0 ? (
+                          <span style={{ color: "#94a3b8", fontSize: 12 }}>—</span>
+                        ) : (
+                          row.extra.map((v, j) => (
+                            <span key={j} style={tag}>
+                              {v}x
+                            </span>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{ color: "#94a3b8", fontSize: 12, marginTop: 6 }}>
+                    Enter within ±5s of the minute. Early exits 2.2x / 3.5x if pressure is high.
+                    {row.guess > 0 && (
+                      <b style={{ color: "#e2e8f0" }}>&nbsp; • Single-odd: {row.guess}x</b>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
